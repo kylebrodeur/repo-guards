@@ -1,7 +1,8 @@
 [project]
 name = "repo-guards"
-version = "0.1.3"
+version = "0.1.4"
 description = "Config-driven repo-discipline guards: every trusted claim about a repo becomes an exit code. Five gates, a dry-by-default release flow, and composite GitHub Actions."
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = []  # stdlib only; gh + uv are invoked as CLIs
 
