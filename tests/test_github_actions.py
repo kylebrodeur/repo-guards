@@ -758,6 +758,191 @@ class TestPrivateDependencyInstall:
         )
         assert github_actions.check(repo, cfg(gh_private_repos=("example/shopfront-ui",))).ok
 
+    def test_non_install_git_fetch_step_is_not_an_install_ok(self, repo: Path):
+        # real consumer shape: a revision-verification step runs git fetch
+        # against checked-out packages and a lock script, then rewrites the
+        # remote URLs to plain https://github.com/... — none of that installs
+        # anything even though the repo's lockfile declares private git deps;
+        # the fetches authenticate through the checkouts' persisted tokens
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              lib-a:
+                specifier: github:example/lib-a#abc123
+                version: git+https://github.com/example/lib-a.git#abc123
+            """,
+        )
+        wf(
+            repo,
+            "verify.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the private package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      token: ${{ secrets.READ_TOKEN }}
+                      path: packages/a
+                  - name: Verify exact package revisions
+                    run: |
+                      set -eu
+                      git -C packages/a fetch --no-tags origin "refs/tags/abc123:refs/tags/abc123"
+                      node tools/check-upstream-lock.mjs --ci
+                      git -C packages/a remote set-url origin https://github.com/example/lib-a
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
+    def test_nested_registry_only_npm_ci_scoped_to_its_own_manifests(self, repo: Path):
+        # the real subproject shape: a nested package installs with its own
+        # working-directory and its own lockfile; the root's private git deps
+        # accuse the root install only, never the subproject's registry-only
+        # install
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "lib-a": "github:example/lib-a" }
+            }
+            """,
+        )
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              lib-a:
+                specifier: github:example/lib-a#abc123
+                version: git+https://github.com/example/lib-a.git#abc123
+            """,
+        )
+        manifest(
+            repo,
+            "email/package-lock.json",
+            """
+            {
+              "name": "subproject",
+              "lockfileVersion": 3,
+              "packages": {
+                "node_modules/react": {
+                  "resolved": "https://registry.npmjs.org/react/-/react-19.0.0.tgz",
+                  "integrity": "sha512-registryonly="
+                }
+              }
+            }
+            """,
+        )
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install dependencies
+                    run: pnpm install --frozen-lockfile
+                  - name: Install the subproject dependencies
+                    working-directory: email
+                    run: npm ci
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",)))
+        assert not result  # the ROOT install is red without auth
+        assert any("Install dependencies" in f for f in result.findings)
+        assert not any("Install the subproject dependencies" in f for f in result.findings)
+
+    def test_nested_install_of_its_own_private_dependency_reported(self, repo: Path):
+        # a subproject that declares its OWN private git dep is caught from
+        # its own lockfile, with that lockfile named
+        manifest(
+            repo,
+            "email/package-lock.json",
+            """
+            {
+              "name": "subproject",
+              "lockfileVersion": 3,
+              "packages": {
+                "node_modules/lib-a": {
+                  "version": "git+ssh://git@github.com/example/lib-a.git#abc123"
+                }
+              }
+            }
+            """,
+        )
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the subproject dependencies
+                    working-directory: email
+                    run: npm ci
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",)))
+        assert not result
+        finding = next(f for f in result.findings if "example/lib-a" in f)
+        assert "no visible authentication" in finding
+        assert "step 2" in finding
+        assert "Install the subproject dependencies" in finding
+        assert "email/package-lock.json" in finding
+
+    def test_job_level_working_directory_scopes_manifests(self, repo: Path):
+        # the job's defaults.run.working-directory scopes the install's
+        # manifest scan exactly like a step-level working-directory
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "lib-a": "github:example/lib-a" }
+            }
+            """,
+        )
+        manifest(
+            repo,
+            "email/package-lock.json",
+            """
+            {
+              "name": "subproject",
+              "lockfileVersion": 3,
+              "packages": {
+                "node_modules/react": {
+                  "resolved": "https://registry.npmjs.org/react/-/react-19.0.0.tgz",
+                  "integrity": "sha512-registryonly="
+                }
+              }
+            }
+            """,
+        )
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                defaults:
+                  run:
+                    working-directory: email
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the subproject dependencies
+                    run: npm ci
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
     def test_registry_only_private_named_package_not_reported(self, repo: Path):
         # A registry package whose NAME maps to a private repo slug is not a
         # GitHub source dependency: only a GitHub source form accuses.

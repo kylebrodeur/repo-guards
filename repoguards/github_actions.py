@@ -260,23 +260,66 @@ def _check_credentials(rel: str, job: str, steps: list[tuple[int, dict]], findin
             )
 
 
-def _manifest_git_deps(repo: Path) -> dict[str, tuple[str, ...]]:
-    """Declared slugs mapped to the manifests/lockfiles that reference them
-    through an explicit GitHub SOURCE form (git URL, codeload tarball,
-    `github:` shorthand). A registry version string is never a GitHub source
-    dependency, however the package is named."""
+def _manifest_git_deps(root: Path, prefix: str = "") -> dict[str, tuple[str, ...]]:
+    """Declared slugs mapped to the manifests/lockfiles under `root` that
+    reference them through an explicit GitHub SOURCE form (git URL, codeload
+    tarball, `github:` shorthand). A registry version string is never a
+    GitHub source dependency, however the package is named. `prefix` makes
+    the named files repo-relative (`email/package-lock.json`)."""
     out: dict[str, list[str]] = {}
     for name in MANIFEST_NAMES:
-        path = repo / name
+        path = root / name
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        shown = f"{prefix}/{name}" if prefix else name
         for match in GITHUB_SOURCE.finditer(text):
             slug = match.group(1) or match.group(2)
             names = out.setdefault(slug, [])
-            if name not in names:
-                names.append(name)
+            if shown not in names:
+                names.append(shown)
     return {slug: tuple(names) for slug, names in out.items()}
+
+
+def _norm_workdir(raw: str) -> str:
+    return raw.strip().replace("\\", "/").removeprefix("./").strip("/")
+
+
+def _job_workdir(job: dict) -> str:
+    """The job's `defaults.run.working-directory`: the baseline its steps
+    run in unless a step names its own."""
+    defaults = job.get("defaults")
+    if not isinstance(defaults, dict):
+        return ""
+    run_defaults = defaults.get("run")
+    if not isinstance(run_defaults, dict):
+        return ""
+    return _norm_workdir(str(run_defaults.get("working-directory") or ""))
+
+
+def _step_workdir(step: dict, job_workdir: str) -> str:
+    """The directory a step's command runs in: its own `working-directory`,
+    else the job default, else the repo root."""
+    wd = step.get("working-directory")
+    if isinstance(wd, str) and wd.strip():
+        return _norm_workdir(wd)
+    return job_workdir
+
+
+def _scoped_manifest_deps(
+    repo: Path, step: dict, job_workdir: str, cache: dict[str, dict[str, tuple[str, ...]]]
+) -> dict[str, tuple[str, ...]]:
+    """The manifests this install step actually reads: its own directory's,
+    never the repo root's when the step runs elsewhere. One scan per
+    directory per check."""
+    workdir = _step_workdir(step, job_workdir)
+    if workdir not in cache:
+        root = repo / workdir if workdir else repo
+        if workdir and not root.resolve().is_relative_to(repo.resolve()):
+            cache[workdir] = {}
+        else:
+            cache[workdir] = _manifest_git_deps(root, workdir)
+    return cache[workdir]
 
 
 def _check_installs(
@@ -284,21 +327,27 @@ def _check_installs(
     job: str,
     steps: list[tuple[int, dict]],
     cfg: Config,
-    manifest_deps: dict[str, tuple[str, ...]],
+    repo: Path,
+    job_workdir: str,
+    manifest_cache: dict[str, dict[str, tuple[str, ...]]],
     findings: list[str],
 ) -> None:
     """A git dependency needs visible authentication in the same step or an
-    earlier visible credential configuration. Visibility is declared config:
+    earlier visible credential configuration. Only a package-manager install
+    command installs anything: a `git fetch` / lock-script / remote-URL step
+    in a repo whose manifests declare git deps is not an install, whatever
+    URLs its commands mention. Visibility is declared config:
     `gh_public_repos` exempts, `gh_private_repos` accuses, and an explicit
-    github.com git URL in the command is a git dependency regardless (its
-    visibility is simply undeclared). An install command with no dependency
-    text still installs what the manifests declare: a `gh_private_repos` slug
-    with a GitHub source form there accuses the install step."""
+    github.com git URL in the install command is a git dependency regardless
+    (its visibility is simply undeclared). An install command with no
+    dependency text still installs what ITS directory's manifests declare,
+    and those — scoped by the step's `working-directory` (or the job's
+    `defaults.run.working-directory`) — are what accuse it."""
     public = set(cfg.gh_public_repos)
     private = set(cfg.gh_private_repos)
     for index, step in steps:
         text = _run_text(step)
-        if not text:
+        if not text or not INSTALL_CMD.search(text):
             continue
         explicit = {match.group(1) for match in GIT_URL_DEP.finditer(text)}
         wanted: dict[str, list[str]] = {}
@@ -306,10 +355,9 @@ def _check_installs(
             if slug in public or (slug not in private and slug not in explicit):
                 continue
             wanted.setdefault(slug, [])
-        if INSTALL_CMD.search(text):
-            for slug, names in manifest_deps.items():
-                if slug in private and slug not in public:
-                    wanted.setdefault(slug, []).extend(names)
+        for slug, names in _scoped_manifest_deps(repo, step, job_workdir, manifest_cache).items():
+            if slug in private and slug not in public:
+                wanted.setdefault(slug, []).extend(names)
         for slug in sorted(wanted):
             if any(_visible_auth(prev) for prev_index, prev in steps if prev_index <= index):
                 continue
@@ -356,7 +404,12 @@ def _check_tags(rel: str, job: str, steps: list[tuple[int, dict]], findings: lis
 
 
 def _check_workflow(
-    repo: Path, rel: str, path: Path, cfg: Config, manifest_deps: dict[str, tuple[str, ...]], findings: list[str]
+    repo: Path,
+    rel: str,
+    path: Path,
+    cfg: Config,
+    manifest_cache: dict[str, dict[str, tuple[str, ...]]],
+    findings: list[str],
 ) -> None:
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -393,7 +446,7 @@ def _check_workflow(
             _check_step_shape(repo, rel, str(job_name), index, step, findings)
         _check_nested_verification(rel, str(job_name), parsed, cfg, findings)
         _check_credentials(rel, str(job_name), parsed, findings)
-        _check_installs(rel, str(job_name), parsed, cfg, manifest_deps, findings)
+        _check_installs(rel, str(job_name), parsed, cfg, repo, _job_workdir(job), manifest_cache, findings)
         _check_tags(rel, str(job_name), parsed, findings)
 
 
@@ -410,7 +463,7 @@ def _workflows(repo: Path) -> list[tuple[str, Path]]:
 
 def check(repo: Path, cfg: Config) -> CheckResult:
     findings: list[str] = []
-    manifest_deps = _manifest_git_deps(repo)
+    manifest_cache: dict[str, dict[str, tuple[str, ...]]] = {}
     for rel, path in _workflows(repo):
-        _check_workflow(repo, rel, path, cfg, manifest_deps, findings)
+        _check_workflow(repo, rel, path, cfg, manifest_cache, findings)
     return CheckResult(ok=not findings, findings=tuple(findings))
