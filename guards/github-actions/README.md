@@ -34,8 +34,8 @@ run. Every finding names the workflow path and the step (index and name).
 ## Quick start
 
 ```sh
-python3 setup.py --target /path/to/consumer --revision <rev>
-python3 scripts/check.py /path/to/consumer
+uv run --no-project python setup.py --target /path/to/consumer --revision <rev>
+uv run --no-project --with pyyaml>=6.0 python scripts/check.py /path/to/consumer
 ```
 
 Setup copies only the files `guard.json` selects, installs the skill at the

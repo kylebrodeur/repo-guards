@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """github-actions guard pack: the workflow-contract gate as a standalone entrypoint.
 
-    python3 check.py <repo> [--config <path>]
+    uv run --no-project --with pyyaml>=6.0 python check.py <repo> [--config <path>]
 
 Runs ONLY this pack's gate over <repo>'s .github/workflows/*.yml|*.yaml and
 prints each finding. Exit codes: 0 green, 1 findings, 2 usage/config error.
@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import yaml  # noqa: F401
 except ModuleNotFoundError:  # pragma: no cover - runtime guard
-    print("check.py: PyYAML is required (python3 -m pip install pyyaml)", file=sys.stderr)
+    print("check.py: run with uv: uv run --no-project --with pyyaml>=6.0 python check.py <repo>", file=sys.stderr)
     raise SystemExit(2) from None
 
 from repoguards import github_actions

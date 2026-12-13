@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[1] / "guards" / "github-actions"
@@ -20,7 +19,18 @@ PIN = "v0.2.0-pin"
 
 def run_setup(target: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(PACK / "setup.py"), "--target", str(target), "--revision", PIN, *args],
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "python",
+            str(PACK / "setup.py"),
+            "--target",
+            str(target),
+            "--revision",
+            PIN,
+            *args,
+        ],
         capture_output=True,
         text=True,
     )

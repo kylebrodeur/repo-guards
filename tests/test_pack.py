@@ -1,23 +1,43 @@
-"""The pack is self-contained and stays identical to the verified source.
+"""The github-actions pack's uv execution and source-drift contracts.
 
 `guards/github-actions/scripts/repoguards/github_actions.py` must be a
-byte-identical copy of `repoguards/github_actions.py`: the pack is the
-vendoring unit consumers pin, and this test is the contract that catches
-drift between the two. The standalone entrypoint runs against the pack's
-own fixtures with no dependency on the full repo-guards package.
+byte-identical copy of `repoguards/github_actions.py`. The standalone
+entrypoint runs through uv against the pack's own fixtures.
 """
 
 from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "guards" / "github-actions"
 FIXTURES = PACK / "tests" / "fixtures"
 
+
+def test_ci_snippet_uses_uv_for_bootstrap_and_check():
+    snippet = (PACK / "hooks" / "ci-snippet.yml").read_text()
+    assert "astral-sh/setup-uv@" in snippet
+    assert "uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py ." in snippet
+    assert "pip install" not in snippet
+
+
+def test_local_hook_requires_uv():
+    hook = (PACK / "hooks" / "check-github-actions.sh").read_text()
+    assert "command -v uv" in hook
+    assert "exec uv run --no-project --with pyyaml>=6.0 python" in hook
+    assert "pip install" not in hook
+
+
+def test_standalone_entrypoint_documents_uv():
+    entrypoint = (PACK / "scripts" / "check.py").read_text()
+    assert "uv run --no-project --with pyyaml>=6.0 python check.py" in entrypoint
+    assert "pip install" not in entrypoint
+
+
+def test_setup_documents_uv_no_project():
+    assert "uv run --no-project python setup.py" in (PACK / "setup.py").read_text()
 
 def test_pack_implementation_is_the_verified_source():
     source = (ROOT / "repoguards" / "github_actions.py").read_text()
@@ -36,7 +56,7 @@ def fixture_repo(tmp_path: Path, workflow: str, package: str) -> Path:
 
 def run_check(repo: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(PACK / "scripts" / "check.py"), str(repo)],
+        ["uv", "run", "--no-project", "--with", "pyyaml>=6.0", "python", str(PACK / "scripts" / "check.py"), str(repo)],
         capture_output=True,
         text=True,
     )

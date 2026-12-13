@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Provision ONLY the github-actions guard pack into a consumer repo.
 
-    python3 setup.py --target <consumer-repo> [--revision <rev>]
+    uv run --no-project python setup.py --target <consumer-repo> [--revision <rev>]
                      [--with-ci] [--overwrite-skill]
 
 Copies the files `guard.json` selects (and nothing else) into the

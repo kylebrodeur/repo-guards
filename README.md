@@ -15,14 +15,14 @@ self-contained unit with its own scripts, tests, docs, skill, hooks, and
 manifest. The first pack is `guards/github-actions/`.
 
 ```sh
-python3 guards/github-actions/setup.py --target /path/to/consumer --revision <rev>
+uv run --no-project python guards/github-actions/setup.py --target /path/to/consumer --revision <rev>
 ```
 
 Setup copies only the selected pack, installs its skill at the consumer's
 `.claude/skills/github-actions/SKILL.md`, and prints the destinations. It does
 not create `.repolice.toml`, add a workflow, or activate a gate. The consumer
 explicitly selects `gates = ["github_actions"]` or runs
-`python3 tools/guards/github-actions/scripts/check.py .`.
+`uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .`.
 
 ## Install the full kit
 

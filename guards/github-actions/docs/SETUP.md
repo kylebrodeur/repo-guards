@@ -6,7 +6,7 @@ gate runs and no CI hook exists until the consumer wires them.
 ## 1. Provision at a pinned revision
 
 ```sh
-python3 tools/guards/github-actions/setup.py --target /path/to/consumer --revision <rev>
+uv run --no-project python tools/guards/github-actions/setup.py --target /path/to/consumer --revision <rev>
 ```
 
 Prints the code, skill and config destinations and whether CI wiring was
@@ -34,7 +34,7 @@ unknown gate names are refused.
 ## 3. Run it locally
 
 ```sh
-python3 tools/guards/github-actions/scripts/check.py .
+uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .
 ```
 
 Exit 0 green, 1 findings, 2 usage/config error. The only runtime dependency

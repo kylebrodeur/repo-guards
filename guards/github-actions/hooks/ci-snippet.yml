@@ -15,8 +15,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
       - name: Check workflow contracts
         run: |
           set -eu
-          python3 -m pip install --quiet pyyaml
-          python3 tools/guards/github-actions/scripts/check.py .
+          uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .
