@@ -45,24 +45,26 @@ TAG_REF = re.compile(r"refs/tags/([^\s:'\"]+)")
 VERIFY_MARKER = re.compile(r"verify-tag|check-tag|verify-release|check-upstream-lock|rev-parse|cat-file")
 DEFAULT_LOCK_SCRIPT = re.compile(r"check-upstream-lock(?:\.[A-Za-z0-9]+)?")
 CHECKOUT = re.compile(r"(?:^|/)checkout@", re.I)
-INSTALL_CMD = re.compile(
-    r"\b(?:pnpm\s+(?:install|i|add)|npm\s+(?:ci|install|i)|yarn\s+(?:install|add)"
-    r"|uv\s+(?:sync|pip\s+install)|pip3?\s+install|poetry\s+install)\b"
+INSTALL_TOOL = re.compile(
+    r"\b(pnpm|npm|yarn|uv|pip3?(?:\.\d+)*|poetry)\s+(?:-\S+\s+)*(?:install|i|ci|add|sync)\b", re.I
 )
 GITHUB_SOURCE = re.compile(
     r"(?:git\+)?(?:https?://(?:codeload\.)?|ssh://git@|git@)github\.com[/:]"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?![\w.-])"
     r"|github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
 )
-MANIFEST_NAMES = (
-    "package.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "pnpm-lock.yml",
-    "yarn.lock",
-    "pyproject.toml",
-    "uv.lock",
-)
+PYTHON_MANIFESTS = ("pyproject.toml", "uv.lock", "poetry.lock", "requirements.txt", "requirements-dev.txt")
+# Each package manager inspects ONLY its own ecosystem's manifests/lockfiles:
+# a pip/uv/poetry install is never accused by pnpm-lock.yaml, and a node
+# install never by uv.lock.
+TOOL_MANIFESTS: dict[str, tuple[str, ...]] = {
+    "pnpm": ("package.json", "pnpm-lock.yaml", "pnpm-lock.yml"),
+    "npm": ("package.json", "package-lock.json"),
+    "yarn": ("package.json", "yarn.lock"),
+    "uv": PYTHON_MANIFESTS,
+    "pip": PYTHON_MANIFESTS,
+    "poetry": PYTHON_MANIFESTS,
+}
 
 
 def _is_setup_line(line: str) -> bool:
@@ -260,14 +262,14 @@ def _check_credentials(rel: str, job: str, steps: list[tuple[int, dict]], findin
             )
 
 
-def _manifest_git_deps(root: Path, prefix: str = "") -> dict[str, tuple[str, ...]]:
-    """Declared slugs mapped to the manifests/lockfiles under `root` that
-    reference them through an explicit GitHub SOURCE form (git URL, codeload
-    tarball, `github:` shorthand). A registry version string is never a
-    GitHub source dependency, however the package is named. `prefix` makes
-    the named files repo-relative (`email/package-lock.json`)."""
+def _manifest_git_deps(root: Path, files: tuple[str, ...], prefix: str = "") -> dict[str, tuple[str, ...]]:
+    """Declared slugs mapped to the given manifests/lockfiles under `root`
+    that reference them through an explicit GitHub SOURCE form (git URL,
+    codeload tarball, `github:` shorthand). A registry version string is
+    never a GitHub source dependency, however the package is named. `prefix`
+    makes the named files repo-relative (`email/package-lock.json`)."""
     out: dict[str, list[str]] = {}
-    for name in MANIFEST_NAMES:
+    for name in files:
         path = root / name
         if not path.is_file():
             continue
@@ -307,19 +309,21 @@ def _step_workdir(step: dict, job_workdir: str) -> str:
 
 
 def _scoped_manifest_deps(
-    repo: Path, step: dict, job_workdir: str, cache: dict[str, dict[str, tuple[str, ...]]]
+    repo: Path, step: dict, job_workdir: str, tool: str, cache: dict[tuple[str, str], dict[str, tuple[str, ...]]]
 ) -> dict[str, tuple[str, ...]]:
-    """The manifests this install step actually reads: its own directory's,
-    never the repo root's when the step runs elsewhere. One scan per
-    directory per check."""
+    """The manifests this install step actually reads: its own ecosystem's
+    files in its own directory, never the repo root's when the step runs
+    elsewhere and never another ecosystem's lockfiles. One scan per
+    (directory, tool) per check."""
     workdir = _step_workdir(step, job_workdir)
-    if workdir not in cache:
+    key = (workdir, tool)
+    if key not in cache:
         root = repo / workdir if workdir else repo
         if workdir and not root.resolve().is_relative_to(repo.resolve()):
-            cache[workdir] = {}
+            cache[key] = {}
         else:
-            cache[workdir] = _manifest_git_deps(root, workdir)
-    return cache[workdir]
+            cache[key] = _manifest_git_deps(root, TOOL_MANIFESTS[tool], workdir)
+    return cache[key]
 
 
 def _check_installs(
@@ -329,33 +333,39 @@ def _check_installs(
     cfg: Config,
     repo: Path,
     job_workdir: str,
-    manifest_cache: dict[str, dict[str, tuple[str, ...]]],
+    manifest_cache: dict[tuple[str, str], dict[str, tuple[str, ...]]],
     findings: list[str],
 ) -> None:
     """A git dependency needs visible authentication in the same step or an
     earlier visible credential configuration. Only a package-manager install
     command installs anything: a `git fetch` / lock-script / remote-URL step
     in a repo whose manifests declare git deps is not an install, whatever
-    URLs its commands mention. Visibility is declared config:
-    `gh_public_repos` exempts, `gh_private_repos` accuses, and an explicit
-    github.com git URL in the install command is a git dependency regardless
-    (its visibility is simply undeclared). An install command with no
-    dependency text still installs what ITS directory's manifests declare,
-    and those — scoped by the step's `working-directory` (or the job's
-    `defaults.run.working-directory`) — are what accuse it."""
+    URLs its commands mention. Each tool inspects only its OWN ecosystem's
+    manifests in the step's directory (its `working-directory`, else the
+    job's `defaults.run.working-directory`, else the repo root): pip/uv/
+    poetry -> pyproject/uv.lock/poetry.lock/requirements*, pnpm -> package.json/
+    pnpm-lock*, npm -> package.json/package-lock.json, yarn -> package.json/
+    yarn.lock. Visibility is declared config: `gh_public_repos` exempts,
+    `gh_private_repos` accuses, and an explicit github.com git URL in the
+    install command is a git dependency regardless (its visibility is simply
+    undeclared)."""
     public = set(cfg.gh_public_repos)
     private = set(cfg.gh_private_repos)
     for index, step in steps:
         text = _run_text(step)
-        if not text or not INSTALL_CMD.search(text):
+        tool_match = INSTALL_TOOL.search(text) if text else None
+        if not tool_match:
             continue
+        tool = tool_match.group(1).lower()
+        if tool.startswith("pip"):
+            tool = "pip"
         explicit = {match.group(1) for match in GIT_URL_DEP.finditer(text)}
         wanted: dict[str, list[str]] = {}
         for slug in explicit | {match.group(1) for match in SHORT_DEP.finditer(text)}:
             if slug in public or (slug not in private and slug not in explicit):
                 continue
             wanted.setdefault(slug, [])
-        for slug, names in _scoped_manifest_deps(repo, step, job_workdir, manifest_cache).items():
+        for slug, names in _scoped_manifest_deps(repo, step, job_workdir, tool, manifest_cache).items():
             if slug in private and slug not in public:
                 wanted.setdefault(slug, []).extend(names)
         for slug in sorted(wanted):
@@ -408,7 +418,7 @@ def _check_workflow(
     rel: str,
     path: Path,
     cfg: Config,
-    manifest_cache: dict[str, dict[str, tuple[str, ...]]],
+    manifest_cache: dict[tuple[str, str], dict[str, tuple[str, ...]]],
     findings: list[str],
 ) -> None:
     try:
@@ -463,7 +473,7 @@ def _workflows(repo: Path) -> list[tuple[str, Path]]:
 
 def check(repo: Path, cfg: Config) -> CheckResult:
     findings: list[str] = []
-    manifest_cache: dict[str, dict[str, tuple[str, ...]]] = {}
+    manifest_cache: dict[tuple[str, str], dict[str, tuple[str, ...]]] = {}
     for rel, path in _workflows(repo):
         _check_workflow(repo, rel, path, cfg, manifest_cache, findings)
     return CheckResult(ok=not findings, findings=tuple(findings))

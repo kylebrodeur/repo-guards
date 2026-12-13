@@ -1073,6 +1073,135 @@ class TestPrivateDependencyInstall:
         assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
 
 
+class TestManifestToolScoping:
+    """A package-manager install inspects only its own ecosystem's
+    manifests/lockfiles: pip/uv/poetry -> pyproject/uv.lock/requirements*,
+    pnpm -> package.json/pnpm-lock*, npm -> package.json/package-lock.json,
+    yarn -> package.json/yarn.lock. A Python install must never be accused by
+    pnpm-lock.yaml, and a node install never by uv.lock."""
+
+    def test_python_install_ignores_node_lockfiles_ok(self, repo: Path):
+        # real consumer shape: `python3 -m pip install --quiet pyyaml` in a
+        # repo whose pnpm-lock.yaml declares private git deps — those deps are
+        # not what pip installs
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              lib-a:
+                specifier: github:example/lib-a#abc123
+                version: git+https://github.com/example/lib-a.git#abc123
+            """,
+        )
+        wf(
+            repo,
+            "ci.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the guard runtime
+                    run: python3 -m pip install --quiet pyyaml
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
+    def test_node_install_ignores_python_lockfiles_ok(self, repo: Path):
+        manifest(
+            repo,
+            "uv.lock",
+            """
+            [[package]]
+            name = "lib-a"
+            source = { git = "https://github.com/example/lib-a" }
+            """,
+        )
+        wf(
+            repo,
+            "ci.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the locked workspace
+                    run: pnpm install --frozen-lockfile
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
+    def test_python_install_without_github_deps_ok(self, repo: Path):
+        # the guard's own CI shape: Python installs with no GitHub deps in the
+        # python manifests must stay green
+        manifest(
+            repo,
+            "pyproject.toml",
+            """
+            [project]
+            name = "myrepo"
+            version = "0.1.0"
+            dependencies = ["pyyaml>=6.0"]
+            """,
+        )
+        manifest(
+            repo,
+            "uv.lock",
+            """
+            [[package]]
+            name = "pyyaml"
+            version = "6.0.1"
+            source = { registry = "https://pypi.org/simple" }
+            """,
+        )
+        wf(
+            repo,
+            "ci.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - uses: actions/checkout@v4
+                  - name: Install the guard runtime
+                    run: python3 -m pip install --quiet pyyaml
+                  - name: Install
+                    run: uv sync --group dev
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
+    def test_python_install_of_requirements_private_dependency_reported(self, repo: Path):
+        # the matching python manifests still accuse: a requirements file is
+        # exactly what `pip install -r` reads
+        manifest(
+            repo,
+            "requirements.txt",
+            """
+            lib-a @ git+https://github.com/example/lib-a.git
+            """,
+        )
+        wf(
+            repo,
+            "ci.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the pinned tools
+                    run: python3 -m pip install -r requirements.txt
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",)))
+        assert not result
+        finding = next(f for f in result.findings if "example/lib-a" in f)
+        assert "no visible authentication" in finding
+        assert "step 2" in finding
+        assert "Install the pinned tools" in finding
+        assert "requirements.txt" in finding
+
+
 class TestTagVerification:
     """A tag verified in a step must be fetched by checkout or by an explicit
     tag fetch in the job."""
