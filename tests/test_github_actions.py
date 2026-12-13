@@ -30,6 +30,22 @@ def manifest(repo: Path, name: str, text: str) -> None:
     target.write_text(dedent(text))
 
 
+PLAYWRIGHT_PIN = '{"name": "myrepo", "devDependencies": {"@playwright/test": "1.58.2"}}'
+
+
+def fake_browser(repo: Path) -> str:
+    """A provisioned browser executable on THIS machine: the fixture's
+    stand-in for the local host's
+    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome that the
+    kb-linktree readiness command uses. The reuse rule fires only for
+    configured paths that actually exist."""
+    path = repo / "provisioned" / "chrome"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return str(path)
+
+
 class TestParseability:
     def test_unparseable_workflow_reported(self, repo: Path):
         wf(repo, "broken.yml", "jobs: [\n  unclosed\n")
@@ -1356,6 +1372,300 @@ class TestTagVerification:
             """,
         )
         assert github_actions.check(repo, cfg()).ok
+
+
+class TestPlaywrightRunnerCompatibility:
+    """A pinned Playwright older than its runner image's official browser
+    support cannot install browsers there (the real kb-linktree failure:
+    @playwright/test 1.58.2 when ubuntu-latest resolved to the ubuntu-26.04
+    image; Playwright supports 26.04 only from 1.61.0). Only a PROVEN pair
+    accuses: an explicit ubuntu-<ver> runs-on and one exact X.Y.Z pin."""
+
+    def test_pinned_playwright_on_ubuntu_26_04_reported(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        result = github_actions.check(repo, cfg())
+        assert not result
+        assert len(result.findings) == 1
+        finding = result.findings[0]
+        assert "Playwright 1.58.2 cannot install browsers on ubuntu-26.04" in finding
+        assert "1.61.0" in finding
+        assert ".github/workflows/check.yml" in finding
+        assert "job 'check'" in finding
+        assert "step 2" in finding
+        assert "Install Playwright Chromium" in finding
+
+    def test_same_pin_on_ubuntu_24_04_is_green(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_newer_pin_on_ubuntu_26_04_is_green(self, repo: Path):
+        # Ubuntu 26.04 is NOT inherently broken: a Playwright that
+        # officially supports it installs browsers there.
+        manifest(repo, "package.json", '{"devDependencies": {"@playwright/test": "1.62.0"}}')
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_dynamic_runner_is_never_a_proven_failure(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ${{ matrix.os }}
+                strategy:
+                  matrix:
+                    os: [ubuntu-26.04]
+                steps:
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_steps_without_browser_installs_are_green(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Install dependencies
+                    run: pnpm install --frozen-lockfile
+                  - name: Browser tests
+                    run: pnpm exec playwright test --ignore-snapshots
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_install_deps_is_not_a_download(self, repo: Path):
+        # `playwright install-deps` installs system libraries only and
+        # downloads no browser: nothing to prove about a download.
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Install system libraries
+                    run: pnpm exec playwright install-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_range_pin_is_not_a_proven_version(self, repo: Path):
+        manifest(repo, "package.json", '{"devDependencies": {"@playwright/test": "^1.58.2"}}')
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+
+class TestPlaywrightBrowserReuse:
+    """A Chromium download while a usable browser is already provisioned
+    (the job supplies PLAYWRIGHT_EXECUTABLE_PATH, or a
+    `gh_existing_browser_paths` entry exists on this machine) re-downloads
+    what is installed. A step that explicitly downloads a different
+    runtime needs its own download, and nothing provisioned means
+    nothing to reuse."""
+
+    def test_configured_browser_with_unnecessary_download_reported(self, repo: Path):
+        browser = fake_browser(repo)
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_existing_browser_paths=(browser,)))
+        assert not result
+        finding = next(f for f in result.findings if "gh_existing_browser_paths" in f)
+        assert browser in finding
+        assert "PLAYWRIGHT_EXECUTABLE_PATH" in finding
+        assert ".github/workflows/check.yml" in finding
+        assert "step 2" in finding
+        assert "Install Playwright Chromium" in finding
+
+    def test_supplied_executable_path_with_download_reported(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                env:
+                  PLAYWRIGHT_EXECUTABLE_PATH: /opt/provisioned/chrome
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        result = github_actions.check(repo, cfg())
+        assert not result
+        finding = next(f for f in result.findings if "reuse the installed browser" in f)
+        assert "/opt/provisioned/chrome" in finding
+        assert "step 2" in finding
+
+    def test_existing_browser_with_executable_path_and_no_download_is_green(self, repo: Path):
+        browser = fake_browser(repo)
+        wf(
+            repo,
+            "check.yml",
+            f"""
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                env:
+                  PLAYWRIGHT_EXECUTABLE_PATH: {browser}
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                  - name: Typecheck, test and build
+                    run: pnpm check
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_existing_browser_paths=(browser,))).ok
+
+    def test_no_provisioned_browser_allows_the_download(self, repo: Path):
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-latest
+                steps:
+                  - name: Install Playwright Chromium
+                    run: npx playwright install --with-deps chromium
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_configured_path_that_does_not_exist_allows_the_download(self, repo: Path):
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                steps:
+                  - name: Install Playwright Chromium
+                    run: pnpm exec playwright install --with-deps chromium
+            """,
+        )
+        missing = str(repo / "missing-chrome")
+        assert github_actions.check(repo, cfg(gh_existing_browser_paths=(missing,))).ok
+
+    def test_different_runtime_download_is_allowed(self, repo: Path):
+        browser = fake_browser(repo)
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-24.04
+                steps:
+                  - name: Install Playwright WebKit
+                    run: pnpm exec playwright install --with-deps webkit
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_existing_browser_paths=(browser,))).ok
+
+    def test_existing_browser_unsupported_runner_still_reports_compatibility(self, repo: Path):
+        browser = fake_browser(repo)
+        manifest(repo, "package.json", PLAYWRIGHT_PIN)
+        wf(
+            repo,
+            "check.yml",
+            """
+            jobs:
+              check:
+                runs-on: ubuntu-26.04
+                steps:
+                  - name: Install Playwright WebKit
+                    run: pnpm exec playwright install --with-deps webkit
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_existing_browser_paths=(browser,)))
+        assert not result
+        finding = next(f for f in result.findings if "cannot install browsers on ubuntu-26.04" in f)
+        assert "1.58.2" in finding
+        assert "step 1" in finding
+        assert not any("reuse the installed browser" in f or "gh_existing_browser_paths" in f for f in result.findings)
 
 
 class TestWiring:

@@ -1,11 +1,16 @@
 """CLI: `guv` - the guards' entry point.
 
-guv check   <path> [--except parity,prose]   run every gate
+guv check   <path> [--only github_actions] [--except parity,prose]   run the selected gates
 guv release <path> <version> [--cut]         the release flow (dry by default)
 guv init    <path>                           write a starter .repolice.toml
+
+Gate selection precedence: `--only` > config `gates` > all. `--only` and
+`--except` are mutually exclusive; unknown gate names are refused rather
+than silently ignored.
 """
 
 import argparse
+import sys
 from pathlib import Path
 
 from repoguards import ci, github_actions, lockfile_parity, parity, prose, release, version_class
@@ -21,14 +26,40 @@ GUARDS = {
 }
 
 
+def _parse_gate_names(raw: str, source: str) -> tuple[list[str], list[str]]:
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    unknown = [name for name in names if name not in GUARDS]
+    return names, [f"{source}: unknown gate '{name}' (known: {', '.join(GUARDS)})" for name in unknown]
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     repo = Path(args.path).resolve()
+    if args.only and args.except_:
+        print("check: --only and --except are mutually exclusive", file=sys.stderr)
+        return 2
+    if args.only:
+        names, errors = _parse_gate_names(args.only, "--only")
+    else:
+        names, errors = [], []
+    skip, skip_errors = _parse_gate_names(args.except_ or "", "--except")
+    errors.extend(skip_errors)
+    if errors:
+        for error in errors:
+            print(f"check: {error}", file=sys.stderr)
+        return 2
     cfg = Config.load(repo)
-    skip = set((args.except_ or "").split(",")) - {""}
+    if not names and cfg.gates:
+        names, errors = _parse_gate_names(",".join(cfg.gates), "gates")
+        if errors:
+            for error in errors:
+                print(f"check: {error}", file=sys.stderr)
+            return 2
+    selected = names or list(GUARDS)
+    skip_set = set(skip) if not names else set()
     disk = version_on_disk(repo, cfg)
     failures = 0
     for name, guard in GUARDS.items():
-        if name in skip:
+        if name not in selected or name in skip_set:
             continue
         # version-class needs a REQUESTED version: in check-all mode it
         # runs only for a RELEASE CANDIDATE. Checking the disk version
@@ -88,8 +119,9 @@ require_v_prefix = true
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="guv", description="repo-guards: repo-discipline guards")
     sub = parser.add_subparsers(dest="command", required=True)
-    check_p = sub.add_parser("check", help="run every gate")
+    check_p = sub.add_parser("check", help="run the selected gates")
     check_p.add_argument("path", nargs="?", default=".")
+    check_p.add_argument("--only", help="comma-separated gate names to run (beats config `gates`)")
     check_p.add_argument("--except", dest="except_", help="comma-separated guard names to skip")
     check_p.set_defaults(func=cmd_check)
     release_p = sub.add_parser("release", help="the release flow (gates -> tag -> gh release -> parity)")

@@ -1,0 +1,22 @@
+# CI workflow snippet for the github-actions guard pack.
+# Copy into .github/workflows/ and adapt to the consumer's commands.
+# Running this snippet is the CONSUMER'S activation choice; provisioning
+# the pack never enables it.
+name: github-actions guard
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "package.json"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+jobs:
+  workflow-contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check workflow contracts
+        run: |
+          set -eu
+          python3 -m pip install --quiet pyyaml
+          python3 tools/guards/github-actions/scripts/check.py .

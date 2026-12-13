@@ -1,0 +1,11 @@
+# RED fixture: Playwright 1.58.2 cannot install browsers on ubuntu-26.04
+# (the real kb-linktree failure shape).
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium

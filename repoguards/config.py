@@ -12,6 +12,7 @@ the kit's README; the loader accepts any passed path) declares:
     docs_paths = [...]                 # for version-class
     prose_banned = ["-", "-", ...]     # chars/words
     ci = ["uv run pytest tests -q"]    # the verbatim CI commands
+    gates = ["github_actions"]          # run only these gates (guv check)
 
 Every guard is a pure function over (repo_path, config) returning
 CheckResult(ok, findings). The CLI wraps them: `guards check <repo>`,
@@ -76,6 +77,9 @@ class Config:
         r"^\(robust / leverage",
     )
     ci: tuple[str, ...] = ()
+    # Gate selection for `guv check`: run only these gates when non-empty.
+    # Precedence is --only > gates > all; unknown names are refused.
+    gates: tuple[str, ...] = ()
     squash: str | None = None  # None (default no-squash), "always", or never
     notes_candidates: tuple[str, ...] = ()  # extra slug spellings to find notes under
     # The prefix and suffix a family's repo names carry, if any. A
@@ -92,6 +96,9 @@ class Config:
     gh_private_repos: tuple[str, ...] = ()
     gh_public_repos: tuple[str, ...] = ()
     gh_nested_lock_scripts: tuple[str, ...] = ()
+    # Browser executables already provisioned on the checking machine. An
+    # entry that exists makes a fresh Playwright browser download a finding.
+    gh_existing_browser_paths: tuple[str, ...] = ()
 
     @property
     def hook_tags(self) -> tuple[str, ...]:
@@ -134,6 +141,11 @@ class Config:
             raise ValueError("prose_scope: must be an array of strings")
         if _ps is not None and not all(isinstance(s, str) for s in _ps):
             raise ValueError("prose_scope: must be an array of strings")
+        _gates = data.get("gates")
+        if _gates is not None and not isinstance(_gates, list):
+            raise ValueError("gates: must be an array of strings")
+        if _gates is not None and not all(isinstance(s, str) for s in _gates):
+            raise ValueError("gates: must be an array of strings")
         _pm = data.get("prose_marker")
         if _pm is not None and not isinstance(_pm, str):
             raise ValueError("prose_marker: must be a string")
@@ -158,6 +170,7 @@ class Config:
             prose_banned=tuple(data.get("prose_banned") or cls.prose_banned),
             prose_skip_patterns=tuple(data.get("prose_skip_patterns") or cls.prose_skip_patterns),
             ci=tuple(data.get("ci") or ()),
+            gates=tuple(data.get("gates") or ()),
             squash=data.get("squash"),
             notes_candidates=tuple(data.get("notes_candidates") or ()),
             repo_prefix=str(data.get("repo_prefix") or ""),
@@ -168,6 +181,7 @@ class Config:
             gh_private_repos=tuple(data.get("gh_private_repos") or ()),
             gh_public_repos=tuple(data.get("gh_public_repos") or ()),
             gh_nested_lock_scripts=tuple(data.get("gh_nested_lock_scripts") or ()),
+            gh_existing_browser_paths=tuple(data.get("gh_existing_browser_paths") or ()),
         )
         return cfg
 

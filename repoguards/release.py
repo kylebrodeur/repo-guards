@@ -17,10 +17,10 @@ from .config import CheckResult, Config, _run
 def gates(repo: Path, cfg: Config, version: str) -> list[CheckResult]:
     """The gate battery, in the fixed order. Each result names its guard."""
     results = [
+        ("gate: github-actions", github_actions.check(repo, cfg)),
         ("docs-gate: prose", prose.check(repo, cfg)),
         ("gate: version-class", version_class.check(repo, cfg, version)),
         ("gate: lockfile-parity", lockfile_parity.check(repo, cfg)),
-        ("gate: github-actions", github_actions.check(repo, cfg)),
         ("gate: ci-verbatim", ci_guard.check(repo, cfg)),
     ]
     return results

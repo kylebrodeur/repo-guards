@@ -1,0 +1,22 @@
+# repo-guards config example for the github-actions guard pack.
+# Copy to the consumer's .repolice.toml and edit to the repo's reality.
+# Nothing here is active until a `gates` selection (or an explicit --only)
+# names github_actions: provisioning the pack enables no gate.
+
+owner = "OWNER"
+repo = "REPO"
+
+# Gate selection for `guv check` / the pack entrypoint's siblings. Uncomment
+# to run ONLY this gate; `--only github_actions` on the command line wins
+# over this list either way.
+# gates = ["github_actions"]
+
+# Declared GitHub repo visibility (never guessed from package names) and
+# extra nested-source verification script names.
+# gh_private_repos = ["OWNER/private-package"]
+# gh_public_repos = ["OWNER/public-package"]
+# gh_nested_lock_scripts = ["check-upstream-lock.mjs"]
+
+# Browser executables already provisioned on the checking machine. An entry
+# that exists makes a fresh Playwright browser download a finding.
+# gh_existing_browser_paths = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]

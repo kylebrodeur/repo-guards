@@ -65,6 +65,15 @@ TOOL_MANIFESTS: dict[str, tuple[str, ...]] = {
     "pip": PYTHON_MANIFESTS,
     "poetry": PYTHON_MANIFESTS,
 }
+# Real `playwright install` browser downloads (`install-deps` installs
+# system libraries only and downloads nothing).
+PLAYWRIGHT_INSTALL = re.compile(r"(?<![\w-])playwright\s+install(?!-)\b", re.I)
+PLAYWRIGHT_TARGET = re.compile(r"playwright\s+install\S*\s+(?:--\S+\s+)*(\S+)", re.I)
+RUNS_ON_UBUNTU = re.compile(r"^ubuntu-(\d+\.\d+)$")
+NODE_PIN = re.compile(r'"(?:@playwright/test|playwright)"\s*:\s*"(\d+\.\d+\.\d+)"')
+ENV_SET = re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)=", re.M)
+# The exact Playwright release that added ubuntu-26.04 support.
+PLAYWRIGHT_UBUNTU_26_MIN = (1, 61, 0)
 
 
 def _is_setup_line(line: str) -> bool:
@@ -180,6 +189,125 @@ def _lock_script(text: str, cfg: Config) -> str | None:
         if script and script in text:
             return script
     return None
+
+
+def _pin_tuple(pin: str) -> tuple[int, int, int] | None:
+    return tuple(int(part) for part in pin.split("."))  # type: ignore[return-value]
+
+
+def _playwright_pin(repo: Path, step: dict, job_workdir: str) -> str | None:
+    """The exact X.Y.Z Playwright pin the install step's manifests declare,
+    or None when a range/wildcard/absent pin leaves the version unproven.
+    Reads `@playwright/test` / `playwright` from the same scoped package.json
+    the install step would resolve."""
+    workdir = _step_workdir(step, job_workdir)
+    path = repo / workdir / "package.json" if workdir else repo / "package.json"
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8", errors="replace")
+    pins = NODE_PIN.findall(text)
+    return pins[0] if pins else None
+
+
+def _playwright_downloads(step: dict) -> list[str]:
+    """The browser runtimes a `playwright install` step downloads: the named
+    targets, or all configured runtimes when none are named."""
+    out: list[str] = []
+    for line in _run_lines(step):
+        match = PLAYWRIGHT_TARGET.search(line)
+        if not match or not PLAYWRIGHT_INSTALL.search(line):
+            continue
+        arg = match.group(1)
+        if arg.startswith("-") or "${{" in arg:
+            out.append("*")
+        else:
+            out.append(arg.lower())
+    return out
+
+
+def _check_playwright_compatibility(
+    rel: str,
+    job: str,
+    job_def: dict,
+    steps: list[tuple[int, dict]],
+    cfg: Config,
+    repo: Path,
+    job_workdir: str,
+    findings: list[str],
+) -> set[int]:
+    """A pinned Playwright older than its runner image's official browser
+    support cannot install browsers there (the real kb-linktree failure:
+    @playwright/test 1.58.2 when ubuntu-latest resolved to the ubuntu-26.04
+    image). Only a PROVEN pair accuses: an explicit `ubuntu-<ver>` runs-on
+    and one exact X.Y.Z pin in the step's own package.json. A dynamic runs-on
+    or a range/unknown version is not proven and stays green. Returns the
+    flagged step indexes: when the runtime cannot install there, that is the
+    only finding worth reporting for the step."""
+    flagged: set[int] = set()
+    runs_on = job_def.get("runs-on")
+    image = str(runs_on) if isinstance(runs_on, (str, int, float)) else ""
+    image_match = RUNS_ON_UBUNTU.match(image)
+    if not image_match or image_match.group(1) != "26.04":
+        return flagged
+    for index, step in steps:
+        if not _playwright_downloads(step):
+            continue
+        pin = _playwright_pin(repo, step, job_workdir)
+        if pin is None:
+            continue
+        pinned = _pin_tuple(pin)
+        if pinned is None or pinned >= PLAYWRIGHT_UBUNTU_26_MIN:
+            continue
+        flagged.add(index)
+        findings.append(
+            f"{_label(rel, job, index, step)}: Playwright {pin} cannot install browsers on ubuntu-26.04 "
+            "(the first release supporting that image is 1.61.0; upgrade the pin or pin the runner to ubuntu-24.04)"
+        )
+    return flagged
+
+
+def _check_playwright_browser_reuse(
+    rel: str,
+    job: str,
+    job_def: dict,
+    steps: list[tuple[int, dict]],
+    cfg: Config,
+    compat_flagged: set[int],
+    findings: list[str],
+) -> None:
+    """A browser download while a usable browser is already provisioned
+    re-downloads what is installed. Two provisions count: the job supplies
+    `PLAYWRIGHT_EXECUTABLE_PATH` (job env, or set earlier in the job's run
+    steps), or a `gh_existing_browser_paths` entry exists on the checking
+    machine. Only a download of the provisioned runtime family (chromium,
+    or all runtimes when the install names none) accuses: a step that
+    downloads a different runtime needs its own download, and nothing
+    provisioned means nothing to reuse. When the runtime cannot install on
+    the runner at all, the compatibility finding is the only one reported."""
+    configured = [path for path in cfg.gh_existing_browser_paths if Path(path).exists()]
+    job_env = job_def.get("env")
+    exec_paths: list[str] = []
+    if isinstance(job_env, dict) and job_env.get("PLAYWRIGHT_EXECUTABLE_PATH"):
+        exec_paths.append(str(job_env["PLAYWRIGHT_EXECUTABLE_PATH"]))
+    for _, step in steps:
+        for match in ENV_SET.finditer(_run_text(step)):
+            if match.group(1) == "PLAYWRIGHT_EXECUTABLE_PATH":
+                value = _run_text(step)[match.end() :].splitlines()[0].strip().strip("'\"")
+                if value:
+                    exec_paths.append(value)
+    for index, step in steps:
+        targets = _playwright_downloads(step)
+        provisioned = bool(configured or exec_paths)
+        if not targets or not provisioned or index in compat_flagged:
+            continue
+        if not all(target in ("*", "chromium") for target in targets):
+            continue
+        shown = " or ".join(f"`{path}`" for path in (exec_paths or configured))
+        findings.append(
+            f"{_label(rel, job, index, step)}: downloads Playwright browsers although a browser is already "
+            f"provisioned ({shown}); reuse the installed browser via PLAYWRIGHT_EXECUTABLE_PATH instead of "
+            "downloading again (gh_existing_browser_paths declares locally provisioned browsers)"
+        )
 
 
 def _check_step_shape(repo: Path, rel: str, job: str, index: int, step: dict, findings: list[str]) -> None:
@@ -458,6 +586,10 @@ def _check_workflow(
         _check_credentials(rel, str(job_name), parsed, findings)
         _check_installs(rel, str(job_name), parsed, cfg, repo, _job_workdir(job), manifest_cache, findings)
         _check_tags(rel, str(job_name), parsed, findings)
+        compat = _check_playwright_compatibility(
+            rel, str(job_name), job, parsed, cfg, repo, _job_workdir(job), findings
+        )
+        _check_playwright_browser_reuse(rel, str(job_name), job, parsed, cfg, compat, findings)
 
 
 def _workflows(repo: Path) -> list[tuple[str, Path]]:

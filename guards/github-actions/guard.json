@@ -1,0 +1,30 @@
+{
+  "pack": "github-actions",
+  "name": "github-actions guard pack",
+  "entrypoint": "tools/guards/github-actions/scripts/check.py",
+  "runtime": {
+    "language": "python",
+    "requires_python": ">=3.11",
+    "dependencies": ["pyyaml>=6.0"]
+  },
+  "files": [
+    { "src": "scripts/check.py", "dest": "tools/guards/github-actions/scripts/check.py" },
+    { "src": "scripts/repoguards/__init__.py", "dest": "tools/guards/github-actions/scripts/repoguards/__init__.py" },
+    { "src": "scripts/repoguards/config.py", "dest": "tools/guards/github-actions/scripts/repoguards/config.py" },
+    { "src": "scripts/repoguards/github_actions.py", "dest": "tools/guards/github-actions/scripts/repoguards/github_actions.py" }
+  ],
+  "skill": {
+    "src": "skills/github-actions/SKILL.md",
+    "dest": ".claude/skills/github-actions/SKILL.md"
+  },
+  "config_example": {
+    "src": "hooks/repolice.example.toml",
+    "dest": "tools/guards/github-actions/repolice.example.toml"
+  },
+  "ci_snippet": {
+    "src": "hooks/ci-snippet.yml",
+    "dest": ".github/workflows/github-actions-guard.example.yml"
+  },
+  "tests": "tests/fixtures",
+  "docs": ["README.md", "docs/SETUP.md"]
+}

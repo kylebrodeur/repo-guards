@@ -1,0 +1,10 @@
+# GREEN fixture: a Playwright that supports ubuntu-26.04 installs fine there.
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
