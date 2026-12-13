@@ -37,12 +37,32 @@ GIT_URL_DEP = re.compile(
     r"(?:git\+)?(?:https?://|ssh://git@|git@)github\.com[/:]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?![\w.-])"
 )
 SHORT_DEP = re.compile(r"(?:^|[\s'\"=])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?=[\s'\"]|$)")
-GIT_DIR_OP = re.compile(r"git\s+-C\s+(\S+)\s+(fetch|push)\b")
+GIT_C_OP = re.compile(r"git\s+-C\s+(\S+)\s+(fetch|push)\b")
+GIT_CD_OP = re.compile(r"\bcd\s+(\S+)\s*(?:&&|;)")
+GIT_OP = re.compile(r"(?<![\w-])git\s+(fetch|push)\b")
 TAG_FETCH = re.compile(r"git\s+fetch\b[^\n]*\s--tags\b")
 TAG_REF = re.compile(r"refs/tags/([^\s:'\"]+)")
 VERIFY_MARKER = re.compile(r"verify-tag|check-tag|verify-release|check-upstream-lock|rev-parse|cat-file")
 DEFAULT_LOCK_SCRIPT = re.compile(r"check-upstream-lock(?:\.[A-Za-z0-9]+)?")
 CHECKOUT = re.compile(r"(?:^|/)checkout@", re.I)
+INSTALL_CMD = re.compile(
+    r"\b(?:pnpm\s+(?:install|i|add)|npm\s+(?:ci|install|i)|yarn\s+(?:install|add)"
+    r"|uv\s+(?:sync|pip\s+install)|pip3?\s+install|poetry\s+install)\b"
+)
+GITHUB_SOURCE = re.compile(
+    r"(?:git\+)?(?:https?://(?:codeload\.)?|ssh://git@|git@)github\.com[/:]"
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?![\w.-])"
+    r"|github:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
+)
+MANIFEST_NAMES = (
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "pnpm-lock.yml",
+    "yarn.lock",
+    "pyproject.toml",
+    "uv.lock",
+)
 
 
 def _is_setup_line(line: str) -> bool:
@@ -97,29 +117,57 @@ def _is_nested_checkout(step: dict) -> bool:
     return bool(with_.get("repository") or with_.get("path"))
 
 
+def _norm_path(raw: str) -> str:
+    return raw.strip().removeprefix("./").strip("/") or "."
+
+
+def _git_ops(text: str) -> list[tuple[str, str]]:
+    """Git fetch/push operations with the path they target: `git -C <dir>`,
+    `cd <dir> &&` (which moves the rest of the line), and the plain form
+    against the current path (`.` at line start). Nothing broader."""
+    out: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        cwd = "."
+        marks = sorted(
+            ((m.start(), m) for m in (*GIT_CD_OP.finditer(line), *GIT_C_OP.finditer(line), *GIT_OP.finditer(line))),
+            key=lambda pair: pair[0],
+        )
+        for _, match in marks:
+            if match.re is GIT_CD_OP:
+                cwd = _norm_path(match.group(1))
+            elif match.re is GIT_C_OP:
+                out.append((_norm_path(match.group(1)), match.group(2)))
+            else:
+                out.append((cwd, match.group(1)))
+    return out
+
+
+def _checkout_path(step: dict) -> str:
+    """The path a checkout materializes: `path` or the default workspace `.`."""
+    return _norm_path(str(_with(step).get("path") or ""))
+
+
 def _is_deauthing_checkout(step: dict) -> bool:
-    """A checkout that hands its token to git and then says
-    persist-credentials: false: afterwards the token is torn down with the
-    setup it created, and later git fetch/push against its path cannot
-    authenticate."""
+    """A checkout that stores NO credential: `persist-credentials: false`
+    tears down whatever token the step used (an explicit `token` input OR the
+    default `github.token`), so from this step onward a git fetch/push against
+    its path cannot authenticate. No separate cleanup step is required."""
     if not _is_checkout(step):
         return False
-    with_ = _with(step)
-    if not with_.get("token"):
-        return False
-    persisted = with_.get("persist-credentials")
+    persisted = _with(step).get("persist-credentials")
     return persisted in (False, "false", "False")
 
 
 def _visible_auth(step: dict) -> bool:
-    if any(_is_setup_line(line) for line in _run_lines(step)):
-        return True
-    if _is_checkout(step):
-        with_ = _with(step)
-        persisted = with_.get("persist-credentials")
-        if with_.get("token") and persisted not in (False, "false", "False"):
-            return True
-    return False
+    """Credential setup visible to a DIFFERENT repository's clone: the
+    insteadOf/extraheader/netrc/`gh auth setup-git` configuration an installer
+    needs to fetch a private git dependency. A checkout does NOT count here:
+    its persisted token (explicit or the default github.token) is stored in
+    the checked-out repo's own git config and authenticates only fetch/push of
+    that path — which `_check_credentials` models — not the external clones a
+    dependency installer makes. That is why a plain `pnpm install` of a
+    private git dependency fails anonymously even after a normal checkout."""
+    return any(_is_setup_line(line) for line in _run_lines(step))
 
 
 def _lock_script(text: str, cfg: Config) -> str | None:
@@ -163,7 +211,7 @@ def _check_nested_verification(
         if script is None:
             continue
         later_checkouts = [other for other in nested if other > index]
-        covered = any(_lock_script(_run_text(s), cfg) for other, s in steps if other > max(nested))
+        covered = any(_lock_script(_run_text(s), cfg) == script for other, s in steps if other > max(nested))
         if later_checkouts and not covered:
             first = min(later_checkouts)
             first_step = dict(steps)[first]
@@ -175,41 +223,77 @@ def _check_nested_verification(
 
 
 def _check_credentials(rel: str, job: str, steps: list[tuple[int, dict]], findings: list[str]) -> None:
-    """persist-credentials: false + a token means the stored credential is
-    torn down at the removal step; a later git fetch/push against that
-    package cannot authenticate."""
-    for r_index, r_step in steps:
-        if not any(_is_removal_line(line) for line in _run_lines(r_step)):
-            continue
-        deauthed: set[str] = set()
-        for index, step in steps:
-            if index >= r_index:
-                break
-            if _is_deauthing_checkout(step):
-                path = str(_with(step).get("path") or "").strip().strip("/")
-                if path:
-                    deauthed.add(path)
-        if not deauthed:
-            continue
-        for index, step in steps:
-            if index <= r_index:
+    """A checkout with persist-credentials: false leaves its path (default
+    `.`) without a stored credential: a git fetch/push against that path from
+    that step onward cannot authenticate. The deauth is the checkout itself,
+    with or without an explicit token input and with no separate cleanup
+    step; an explicit insteadOf cleanup is preserved as named evidence."""
+    deauthed: list[tuple[int, dict, str]] = []
+    cleanups: list[tuple[int, dict]] = []
+    for index, step in steps:
+        if _is_deauthing_checkout(step):
+            deauthed.append((index, step, _checkout_path(step)))
+        if any(_is_removal_line(line) for line in _run_lines(step)):
+            cleanups.append((index, step))
+    if not deauthed:
+        return
+    for index, step in steps:
+        for target, op in _git_ops(_run_text(step)):
+            causes = [
+                (i, s)
+                for i, s, path in deauthed
+                if path == target
+                and i < index
+                and not any(
+                    _is_setup_line(line) for later, mid in steps if i < later < index for line in _run_lines(mid)
+                )
+            ]
+            if not causes:
                 continue
-            for match in GIT_DIR_OP.finditer(_run_text(step)):
-                target, op = match.group(1).strip().strip("/"), match.group(2)
-                if target in deauthed:
-                    label = _label(rel, job, index, step)
-                    findings.append(
-                        f"{label}: git {op} against {target} after its credentials were removed "
-                        f"(step {r_index} '{_step_name(r_step)}')"
-                    )
+            parts = [f"persist-credentials: false at step {i} '{_step_name(s)}'" for i, s in causes]
+            parts.extend(
+                f"explicit cleanup at step {j} '{_step_name(s)}'" for j, s in cleanups if j < index
+            )
+            findings.append(
+                f"{_label(rel, job, index, step)}: git {op} against {target} after its credentials were removed "
+                f"({'; '.join(parts)})"
+            )
 
 
-def _check_installs(rel: str, job: str, steps: list[tuple[int, dict]], cfg: Config, findings: list[str]) -> None:
+def _manifest_git_deps(repo: Path) -> dict[str, tuple[str, ...]]:
+    """Declared slugs mapped to the manifests/lockfiles that reference them
+    through an explicit GitHub SOURCE form (git URL, codeload tarball,
+    `github:` shorthand). A registry version string is never a GitHub source
+    dependency, however the package is named."""
+    out: dict[str, list[str]] = {}
+    for name in MANIFEST_NAMES:
+        path = repo / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for match in GITHUB_SOURCE.finditer(text):
+            slug = match.group(1) or match.group(2)
+            names = out.setdefault(slug, [])
+            if name not in names:
+                names.append(name)
+    return {slug: tuple(names) for slug, names in out.items()}
+
+
+def _check_installs(
+    rel: str,
+    job: str,
+    steps: list[tuple[int, dict]],
+    cfg: Config,
+    manifest_deps: dict[str, tuple[str, ...]],
+    findings: list[str],
+) -> None:
     """A git dependency needs visible authentication in the same step or an
     earlier visible credential configuration. Visibility is declared config:
     `gh_public_repos` exempts, `gh_private_repos` accuses, and an explicit
-    github.com git URL is a git dependency regardless (its visibility is
-    simply undeclared)."""
+    github.com git URL in the command is a git dependency regardless (its
+    visibility is simply undeclared). An install command with no dependency
+    text still installs what the manifests declare: a `gh_private_repos` slug
+    with a GitHub source form there accuses the install step."""
     public = set(cfg.gh_public_repos)
     private = set(cfg.gh_private_repos)
     for index, step in steps:
@@ -217,16 +301,23 @@ def _check_installs(rel: str, job: str, steps: list[tuple[int, dict]], cfg: Conf
         if not text:
             continue
         explicit = {match.group(1) for match in GIT_URL_DEP.finditer(text)}
-        slugs = explicit | {match.group(1) for match in SHORT_DEP.finditer(text)}
-        for slug in sorted(slugs):
-            if slug in public:
+        wanted: dict[str, list[str]] = {}
+        for slug in explicit | {match.group(1) for match in SHORT_DEP.finditer(text)}:
+            if slug in public or (slug not in private and slug not in explicit):
                 continue
-            if slug not in private and slug not in explicit:
-                continue
+            wanted.setdefault(slug, [])
+        if INSTALL_CMD.search(text):
+            for slug, names in manifest_deps.items():
+                if slug in private and slug not in public:
+                    wanted.setdefault(slug, []).extend(names)
+        for slug in sorted(wanted):
             if any(_visible_auth(prev) for prev_index, prev in steps if prev_index <= index):
                 continue
+            names = wanted[slug]
+            origin = f" (found in {', '.join(names)})" if names else ""
             findings.append(
-                f"{_label(rel, job, index, step)}: installs git dependency {slug} with no visible authentication "
+                f"{_label(rel, job, index, step)}: installs git dependency {slug}{origin} "
+                "with no visible authentication "
                 "(same step or earlier credential configuration; declare it in gh_public_repos if it is public)"
             )
 
@@ -250,6 +341,11 @@ def _check_tags(rel: str, job: str, steps: list[tuple[int, dict]], findings: lis
             with_ = _with(step)
             if with_.get("fetch-tags") is True or str(with_.get("fetch-depth")) == "0":
                 fetch_all = True
+            ref = str(with_.get("ref") or "").strip()
+            if ref.startswith("refs/tags/"):
+                fetched.add(ref[len("refs/tags/") :])
+            elif ref and "${{" not in ref and TAG.fullmatch(ref):
+                fetched.add(ref)
     for index, step, tag in verified:
         if fetch_all or tag in fetched:
             continue
@@ -259,7 +355,9 @@ def _check_tags(rel: str, job: str, steps: list[tuple[int, dict]], findings: lis
         )
 
 
-def _check_workflow(repo: Path, rel: str, path: Path, cfg: Config, findings: list[str]) -> None:
+def _check_workflow(
+    repo: Path, rel: str, path: Path, cfg: Config, manifest_deps: dict[str, tuple[str, ...]], findings: list[str]
+) -> None:
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -295,7 +393,7 @@ def _check_workflow(repo: Path, rel: str, path: Path, cfg: Config, findings: lis
             _check_step_shape(repo, rel, str(job_name), index, step, findings)
         _check_nested_verification(rel, str(job_name), parsed, cfg, findings)
         _check_credentials(rel, str(job_name), parsed, findings)
-        _check_installs(rel, str(job_name), parsed, cfg, findings)
+        _check_installs(rel, str(job_name), parsed, cfg, manifest_deps, findings)
         _check_tags(rel, str(job_name), parsed, findings)
 
 
@@ -312,6 +410,7 @@ def _workflows(repo: Path) -> list[tuple[str, Path]]:
 
 def check(repo: Path, cfg: Config) -> CheckResult:
     findings: list[str] = []
+    manifest_deps = _manifest_git_deps(repo)
     for rel, path in _workflows(repo):
-        _check_workflow(repo, rel, path, cfg, findings)
+        _check_workflow(repo, rel, path, cfg, manifest_deps, findings)
     return CheckResult(ok=not findings, findings=tuple(findings))

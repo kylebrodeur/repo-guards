@@ -24,6 +24,12 @@ def cfg(**kw) -> Config:
     return Config(owner="o", repo="myrepo", **kw)
 
 
+def manifest(repo: Path, name: str, text: str) -> None:
+    target = repo / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(dedent(text))
+
+
 class TestParseability:
     def test_unparseable_workflow_reported(self, repo: Path):
         wf(repo, "broken.yml", "jobs: [\n  unclosed\n")
@@ -193,7 +199,6 @@ class TestCredentialBoundary:
                     with:
                       repository: example/lib-a
                       token: ${{ secrets.READ_TOKEN }}
-                      persist-credentials: false
                       path: packages/a
                   - name: Fetch the locked revision
                     run: git -C packages/a fetch --no-tags origin main
@@ -225,9 +230,11 @@ class TestCredentialBoundary:
         )
         assert github_actions.check(repo, cfg()).ok
 
-    def test_reset_without_a_token_is_not_a_removal(self, repo: Path):
-        # persist-credentials: false without a token input only resets the
-        # extra-header credential; a later fetch of a public package is fine
+    def test_default_token_deauth_needs_no_explicit_token_or_removal(self, repo: Path):
+        # actions/checkout uses the default token when no token input exists,
+        # so persist-credentials: false deauthenticates the checkout path with
+        # or without a token input and with NO separate cleanup step: a later
+        # git fetch against it cannot authenticate.
         wf(
             repo,
             "creds.yml",
@@ -241,10 +248,80 @@ class TestCredentialBoundary:
                       repository: example/lib-a
                       persist-credentials: false
                       path: packages/a
-                  - name: Remove the stored credentials
-                    run: git config --global --unset-all url."https://x-access-token:${READ_TOKEN}@github.com/".insteadOf
                   - name: Fetch the locked revision
                     run: git -C packages/a fetch --no-tags origin main
+            """,
+        )
+        result = github_actions.check(repo, cfg())
+        assert not result
+        finding = next(f for f in result.findings if "fetch" in f and "credentials were removed" in f)
+        assert ".github/workflows/creds.yml" in finding
+        assert "step 2" in finding
+        assert "Fetch the locked revision" in finding
+        assert "step 1" in finding  # the deauthenticating checkout is named too
+
+    def test_plain_git_push_after_default_path_deauth_reported(self, repo: Path):
+        # the default checkout path is `.`; a plain git push is an operation
+        # against it
+        wf(
+            repo,
+            "creds.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the control plane
+                    uses: actions/checkout@v7
+                    with:
+                      persist-credentials: false
+                  - name: Push the release commit
+                    run: git push origin main
+            """,
+        )
+        result = github_actions.check(repo, cfg())
+        assert not result
+        finding = next(f for f in result.findings if "push" in f and "credentials were removed" in f)
+        assert "step 2" in finding
+        assert "Push the release commit" in finding
+
+    def test_cd_git_op_against_deauthed_path_reported(self, repo: Path):
+        wf(
+            repo,
+            "creds.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the private package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      persist-credentials: false
+                      path: packages/a
+                  - name: Fetch the locked revision
+                    run: cd packages/a && git fetch --no-tags origin main
+            """,
+        )
+        result = github_actions.check(repo, cfg())
+        assert not result
+        assert any("fetch" in f and "packages/a" in f and "credentials were removed" in f for f in result.findings)
+
+    def test_cd_git_op_against_unrelated_path_ok(self, repo: Path):
+        wf(
+            repo,
+            "creds.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the private package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      persist-credentials: false
+                      path: packages/a
+                  - name: Fetch something unrelated
+                    run: cd packages/other && git fetch --no-tags origin main
             """,
         )
         assert github_actions.check(repo, cfg()).ok
@@ -257,6 +334,50 @@ class TestCredentialBoundary:
             + """
               - name: Fetch something unrelated
                 run: git -C packages/other fetch --no-tags origin main
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_default_token_checkout_provides_auth_ok(self, repo: Path):
+        # a normal checkout persists the default github.token: subsequent
+        # git fetch/push of the checkout path authenticate without an
+        # explicit token input
+        wf(
+            repo,
+            "creds.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the control plane
+                    uses: actions/checkout@v7
+                  - name: Fetch the locked revision
+                    run: git fetch --no-tags origin main
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
+
+    def test_explicit_reauth_restores_the_path_ok(self, repo: Path):
+        # an explicit credential setup after the deauthenticating checkout
+        # (an insteadOf rewrite against github.com) restores authentication
+        # for a later git fetch against the path
+        wf(
+            repo,
+            "creds.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out the private package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      persist-credentials: false
+                      path: packages/a
+                  - name: Re-authenticate git
+                    run: git config --global url."https://x-access-token:${READ_TOKEN}@github.com/".insteadOf "https://github.com/"
+                  - name: Fetch the locked revision
+                    run: git -C packages/a fetch --no-tags origin main
             """,
         )
         assert github_actions.check(repo, cfg()).ok
@@ -354,6 +475,54 @@ class TestNestedVerification:
         result = github_actions.check(repo, cfg(gh_nested_lock_scripts=("verify-source-lock.mjs",)))
         assert not result
         assert any("verify-source-lock.mjs" in f and "before the nested source checkouts" in f for f in result.findings)
+
+    def test_different_script_after_checkouts_does_not_cover(self, repo: Path):
+        # only the SAME script rerun after the nested checkouts covers the
+        # early invocation; a different verification script does not
+        wf(
+            repo,
+            "nested.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Read the source lock
+                    run: node tools/check-upstream-lock.mjs --ci
+                  - name: Check out the nested package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      path: packages/a
+                  - name: Verify something else
+                    run: node tools/verify-source-lock.mjs
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_nested_lock_scripts=("verify-source-lock.mjs",)))
+        assert not result
+        finding = next(f for f in result.findings if "check-upstream-lock.mjs" in f)
+        assert "step 1" in finding
+        assert "before the nested source checkouts" in finding
+
+    def test_same_script_rerun_after_checkouts_covers(self, repo: Path):
+        wf(
+            repo,
+            "nested.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Read the source lock
+                    run: node tools/check-upstream-lock.mjs --ci
+                  - name: Check out the nested package
+                    uses: actions/checkout@v7
+                    with:
+                      repository: example/lib-a
+                      path: packages/a
+                  - name: Read the source lock again
+                    run: node tools/check-upstream-lock.mjs --ci
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
 
 
 class TestPrivateDependencyInstall:
@@ -481,10 +650,267 @@ class TestPrivateDependencyInstall:
         )
         assert github_actions.check(repo, cfg()).ok
 
+    def test_frozen_install_of_manifest_private_dependency_reported(self, repo: Path):
+        # The real consumer shape: the dependency text lives in the manifest
+        # and lockfile, and the step is a bare frozen install.
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "shopfront-ui": "github:example/shopfront-ui" }
+            }
+            """,
+        )
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              shopfront-ui:
+                resolution: {tarball: https://codeload.github.com/example/shopfront-ui/tar.gz/00112233445566778899aabbccddeeff00112233}
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the locked workspace
+                    run: pnpm install --frozen-lockfile
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_private_repos=("example/shopfront-ui",)))
+        assert not result
+        finding = next(f for f in result.findings if "example/shopfront-ui" in f)
+        assert "no visible authentication" in finding
+        assert ".github/workflows/deps.yml" in finding
+        assert "step 2" in finding
+        assert "Install the locked workspace" in finding
+        assert any(name in finding for name in ("package.json", "pnpm-lock.yaml"))
+
+    def test_authenticated_frozen_install_of_manifest_private_dependency_ok(self, repo: Path):
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "shopfront-ui": "github:example/shopfront-ui" }
+            }
+            """,
+        )
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              shopfront-ui:
+                resolution: {tarball: https://codeload.github.com/example/shopfront-ui/tar.gz/00112233445566778899aabbccddeeff00112233}
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Authenticate git
+                    run: git config --global url."https://x-access-token:${READ_TOKEN}@github.com/".insteadOf "https://github.com/"
+                  - name: Install the locked workspace
+                    run: pnpm install --frozen-lockfile
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/shopfront-ui",))).ok
+
+    def test_frozen_install_with_same_step_insteadof_auth_ok(self, repo: Path):
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "shopfront-ui": "github:example/shopfront-ui" }
+            }
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the locked workspace
+                    env:
+                      READ_TOKEN: ${{ secrets.READ_TOKEN }}
+                    run: |
+                      git config --global url."https://x-access-token:${READ_TOKEN}@github.com/".insteadOf "https://github.com/"
+                      pnpm install --frozen-lockfile
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/shopfront-ui",))).ok
+
+    def test_registry_only_private_named_package_not_reported(self, repo: Path):
+        # A registry package whose NAME maps to a private repo slug is not a
+        # GitHub source dependency: only a GitHub source form accuses.
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "@example/lib-a": "^1.2.3" }
+            }
+            """,
+        )
+        manifest(
+            repo,
+            "pnpm-lock.yaml",
+            """
+            packages:
+              "@example/lib-a@1.2.3":
+                resolution: {integrity: sha512-registryonly=}
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the locked workspace
+                    run: pnpm install --frozen-lockfile
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
+    def test_manifest_declared_public_dependency_ok(self, repo: Path):
+        manifest(
+            repo,
+            "package.json",
+            """
+            {
+              "name": "myrepo",
+              "dependencies": { "lib-a": "github:example/lib-a" }
+            }
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Install the locked workspace
+                    run: npm ci
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_public_repos=("example/lib-a",))).ok
+
+    def test_python_manifest_private_dependency_reported(self, repo: Path):
+        manifest(
+            repo,
+            "pyproject.toml",
+            """
+            [project]
+            name = "myrepo"
+            version = "0.1.0"
+            dependencies = ["lib-a @ git+https://github.com/example/lib-a.git"]
+            """,
+        )
+        manifest(
+            repo,
+            "uv.lock",
+            """
+            [[package]]
+            name = "lib-a"
+            source = { git = "https://github.com/example/lib-a" }
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Sync the locked environment
+                    run: uv sync --frozen
+            """,
+        )
+        result = github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",)))
+        assert not result
+        finding = next(f for f in result.findings if "example/lib-a" in f)
+        assert "no visible authentication" in finding
+        assert ".github/workflows/deps.yml" in finding
+        assert "step 2" in finding
+        assert "Sync the locked environment" in finding
+        assert "uv.lock" in finding
+
+    def test_authenticated_python_install_ok(self, repo: Path):
+        manifest(
+            repo,
+            "pyproject.toml",
+            """
+            [project]
+            name = "myrepo"
+            version = "0.1.0"
+            dependencies = ["lib-a @ git+https://github.com/example/lib-a.git"]
+            """,
+        )
+        wf(
+            repo,
+            "deps.yml",
+            """
+            jobs:
+              install:
+                steps:
+                  - uses: actions/checkout@v7
+                  - name: Authenticate git
+                    run: git config --global url."https://x-access-token:${READ_TOKEN}@github.com/".insteadOf "https://github.com/"
+                  - name: Sync the locked environment
+                    run: uv sync --frozen
+            """,
+        )
+        assert github_actions.check(repo, cfg(gh_private_repos=("example/lib-a",))).ok
+
 
 class TestTagVerification:
     """A tag verified in a step must be fetched by checkout or by an explicit
     tag fetch in the job."""
+
+    def test_checkout_with_static_tag_ref_ok(self, repo: Path):
+        # actions/checkout with ref: v1.2.3 fetches that tag even at the
+        # default fetch-depth: a later verification of it is green
+        wf(
+            repo,
+            "tags.yml",
+            """
+            jobs:
+              verify:
+                steps:
+                  - name: Check out
+                    uses: actions/checkout@v7
+                    with:
+                      ref: v1.2.3
+                  - name: Verify the release tag
+                    run: node tools/verify-tag.mjs v1.2.3
+            """,
+        )
+        assert github_actions.check(repo, cfg()).ok
 
     def test_tag_verification_without_a_tag_fetch_reported(self, repo: Path):
         wf(
@@ -497,7 +923,7 @@ class TestTagVerification:
                   - name: Check out
                     uses: actions/checkout@v7
                     with:
-                      ref: v1.2.3
+                      ref: refs/heads/main
                   - name: Verify the release tag
                     run: node tools/verify-tag.mjs v1.2.3
             """,
