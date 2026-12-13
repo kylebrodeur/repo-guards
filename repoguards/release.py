@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import ci as ci_guard
-from . import lockfile_parity, parity, prose, version_class
+from . import github_actions, lockfile_parity, parity, prose, version_class
 from .config import CheckResult, Config, _run
 
 
@@ -20,6 +20,7 @@ def gates(repo: Path, cfg: Config, version: str) -> list[CheckResult]:
         ("docs-gate: prose", prose.check(repo, cfg)),
         ("gate: version-class", version_class.check(repo, cfg, version)),
         ("gate: lockfile-parity", lockfile_parity.check(repo, cfg)),
+        ("gate: github-actions", github_actions.check(repo, cfg)),
         ("gate: ci-verbatim", ci_guard.check(repo, cfg)),
     ]
     return results

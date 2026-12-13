@@ -1,0 +1,317 @@
+"""The github-actions gate: static workflow checks before push/release.
+
+Parses .github/workflows/*.yml|*.yaml structurally (PyYAML) and refuses
+the predictable workflow failures that GitHub Actions would otherwise
+only show at run time:
+
+- nested source verification (a lock/verification command that inspects
+  nested checkouts) that never runs after those checkouts exist
+- tag verification without a tag fetch
+- git fetch/push against a package checked out with
+  persist-credentials: false after the stored credentials are removed
+- private git dependency installation without visible authentication
+
+BOUNDARY: a static guard is not a substitute for a real green GitHub
+Actions run. Green here means the workflow is coherent on paper; only a
+live run proves it executes. Every finding names the workflow path and
+the step (index and name).
+
+Visibility and shape are CONFIG, never guesswork: `gh_private_repos` /
+`gh_public_repos` declare what a short dependency spec names, and a
+github.com URL is a git dependency by construction. `gh_nested_lock_scripts`
+adds recognized nested-source verification command names on top of the
+generic `check-upstream-lock` shape.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import yaml
+
+from .config import CheckResult, Config
+
+TAG = re.compile(r"(?<![\w./-])v?\d+\.\d+\.\d+(?![\w./-])")
+GIT_URL_DEP = re.compile(
+    r"(?:git\+)?(?:https?://|ssh://git@|git@)github\.com[/:]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?![\w.-])"
+)
+SHORT_DEP = re.compile(r"(?:^|[\s'\"=])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?=[\s'\"]|$)")
+GIT_DIR_OP = re.compile(r"git\s+-C\s+(\S+)\s+(fetch|push)\b")
+TAG_FETCH = re.compile(r"git\s+fetch\b[^\n]*\s--tags\b")
+TAG_REF = re.compile(r"refs/tags/([^\s:'\"]+)")
+VERIFY_MARKER = re.compile(r"verify-tag|check-tag|verify-release|check-upstream-lock|rev-parse|cat-file")
+DEFAULT_LOCK_SCRIPT = re.compile(r"check-upstream-lock(?:\.[A-Za-z0-9]+)?")
+CHECKOUT = re.compile(r"(?:^|/)checkout@", re.I)
+
+
+def _is_setup_line(line: str) -> bool:
+    """A line that configures git/credential authentication (not its removal)."""
+    lowered = line.lower()
+    if "--unset" in line or "--remove-section" in line:
+        return False
+    return any(marker in lowered for marker in ("insteadof", "extraheader", "gh auth setup-git", ".netrc"))
+
+
+def _is_removal_line(line: str) -> bool:
+    """A line that removes a previously configured credential (an insteadOf
+    rewrite torn down with --unset / --remove-section)."""
+    return "insteadof" in line.lower() and ("--unset" in line or "--remove-section" in line)
+
+
+def _run_lines(step: dict) -> list[str]:
+    run = step.get("run")
+    return run.splitlines() if isinstance(run, str) else []
+
+
+def _step_name(step: dict) -> str:
+    name = step.get("name")
+    return str(name) if name else "(unnamed)"
+
+
+def _run_text(step: dict) -> str:
+    run = step.get("run")
+    return run if isinstance(run, str) else ""
+
+
+def _with(step: dict) -> dict:
+    with_ = step.get("with")
+    return with_ if isinstance(with_, dict) else {}
+
+
+def _label(rel: str, job: str, index: int, step: dict) -> str:
+    return f"{rel}: job '{job}' step {index} '{_step_name(step)}'"
+
+
+def _is_checkout(step: dict) -> bool:
+    uses = step.get("uses")
+    return isinstance(uses, str) and bool(CHECKOUT.search(uses))
+
+
+def _is_nested_checkout(step: dict) -> bool:
+    """A checkout of ANOTHER repository (named or placed in its own path):
+    the nested sources a lock/verification command inspects."""
+    if not _is_checkout(step):
+        return False
+    with_ = _with(step)
+    return bool(with_.get("repository") or with_.get("path"))
+
+
+def _is_deauthing_checkout(step: dict) -> bool:
+    """A checkout that hands its token to git and then says
+    persist-credentials: false: afterwards the token is torn down with the
+    setup it created, and later git fetch/push against its path cannot
+    authenticate."""
+    if not _is_checkout(step):
+        return False
+    with_ = _with(step)
+    if not with_.get("token"):
+        return False
+    persisted = with_.get("persist-credentials")
+    return persisted in (False, "false", "False")
+
+
+def _visible_auth(step: dict) -> bool:
+    if any(_is_setup_line(line) for line in _run_lines(step)):
+        return True
+    if _is_checkout(step):
+        with_ = _with(step)
+        persisted = with_.get("persist-credentials")
+        if with_.get("token") and persisted not in (False, "false", "False"):
+            return True
+    return False
+
+
+def _lock_script(text: str, cfg: Config) -> str | None:
+    match = DEFAULT_LOCK_SCRIPT.search(text)
+    if match:
+        return match.group(0)
+    for script in cfg.gh_nested_lock_scripts:
+        if script and script in text:
+            return script
+    return None
+
+
+def _check_step_shape(repo: Path, rel: str, job: str, index: int, step: dict, findings: list[str]) -> None:
+    label = _label(rel, job, index, step)
+    run = step.get("run")
+    if run is not None and not isinstance(run, str):
+        findings.append(f"{label}: `run` must be a string, got {type(run).__name__}")
+        return
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return
+    if uses.startswith("./"):
+        root = repo / uses[2:]
+        if not any((root / name).is_file() for name in ("action.yml", "action.yaml", "Dockerfile")):
+            findings.append(f"{label}: local action {uses} not found")
+    elif "@" not in uses and not uses.startswith("docker://"):
+        findings.append(f"{label}: unpinned `uses` '{uses}' (pin it to a tag or SHA)")
+
+
+def _check_nested_verification(
+    rel: str, job: str, steps: list[tuple[int, dict]], cfg: Config, findings: list[str]
+) -> None:
+    """A lock/verification command inspects the nested sources: it must run
+    AFTER the nested checkouts exist. An invocation that only runs before
+    them verifies nothing (or fails outright)."""
+    nested = [index for index, step in steps if _is_nested_checkout(step)]
+    if not nested:
+        return
+    for index, step in steps:
+        script = _lock_script(_run_text(step), cfg)
+        if script is None:
+            continue
+        later_checkouts = [other for other in nested if other > index]
+        covered = any(_lock_script(_run_text(s), cfg) for other, s in steps if other > max(nested))
+        if later_checkouts and not covered:
+            first = min(later_checkouts)
+            first_step = dict(steps)[first]
+            findings.append(
+                f"{_label(rel, job, index, step)}: verifies nested sources via `{script}` "
+                f"before the nested source checkouts (first is step {first} '{_step_name(first_step)}') "
+                "and never after them"
+            )
+
+
+def _check_credentials(rel: str, job: str, steps: list[tuple[int, dict]], findings: list[str]) -> None:
+    """persist-credentials: false + a token means the stored credential is
+    torn down at the removal step; a later git fetch/push against that
+    package cannot authenticate."""
+    for r_index, r_step in steps:
+        if not any(_is_removal_line(line) for line in _run_lines(r_step)):
+            continue
+        deauthed: set[str] = set()
+        for index, step in steps:
+            if index >= r_index:
+                break
+            if _is_deauthing_checkout(step):
+                path = str(_with(step).get("path") or "").strip().strip("/")
+                if path:
+                    deauthed.add(path)
+        if not deauthed:
+            continue
+        for index, step in steps:
+            if index <= r_index:
+                continue
+            for match in GIT_DIR_OP.finditer(_run_text(step)):
+                target, op = match.group(1).strip().strip("/"), match.group(2)
+                if target in deauthed:
+                    label = _label(rel, job, index, step)
+                    findings.append(
+                        f"{label}: git {op} against {target} after its credentials were removed "
+                        f"(step {r_index} '{_step_name(r_step)}')"
+                    )
+
+
+def _check_installs(rel: str, job: str, steps: list[tuple[int, dict]], cfg: Config, findings: list[str]) -> None:
+    """A git dependency needs visible authentication in the same step or an
+    earlier visible credential configuration. Visibility is declared config:
+    `gh_public_repos` exempts, `gh_private_repos` accuses, and an explicit
+    github.com git URL is a git dependency regardless (its visibility is
+    simply undeclared)."""
+    public = set(cfg.gh_public_repos)
+    private = set(cfg.gh_private_repos)
+    for index, step in steps:
+        text = _run_text(step)
+        if not text:
+            continue
+        explicit = {match.group(1) for match in GIT_URL_DEP.finditer(text)}
+        slugs = explicit | {match.group(1) for match in SHORT_DEP.finditer(text)}
+        for slug in sorted(slugs):
+            if slug in public:
+                continue
+            if slug not in private and slug not in explicit:
+                continue
+            if any(_visible_auth(prev) for prev_index, prev in steps if prev_index <= index):
+                continue
+            findings.append(
+                f"{_label(rel, job, index, step)}: installs git dependency {slug} with no visible authentication "
+                "(same step or earlier credential configuration; declare it in gh_public_repos if it is public)"
+            )
+
+
+def _check_tags(rel: str, job: str, steps: list[tuple[int, dict]], findings: list[str]) -> None:
+    """A tag a step verifies must exist locally: fetched by checkout
+    (fetch-tags / full history) or by an explicit tag fetch anywhere in the
+    job. Placeholders and expressions are not static tag claims."""
+    fetched: set[str] = set()
+    fetch_all = False
+    verified: list[tuple[int, dict, str]] = []
+    for index, step in steps:
+        text = _run_text(step)
+        if text:
+            if TAG_FETCH.search(text):
+                fetch_all = True
+            fetched.update(TAG_REF.findall(text))
+            if VERIFY_MARKER.search(text):
+                verified.extend((index, step, match.group(0)) for match in TAG.finditer(text))
+        if _is_checkout(step):
+            with_ = _with(step)
+            if with_.get("fetch-tags") is True or str(with_.get("fetch-depth")) == "0":
+                fetch_all = True
+    for index, step, tag in verified:
+        if fetch_all or tag in fetched:
+            continue
+        findings.append(
+            f"{_label(rel, job, index, step)}: verifies tag {tag} without a tag fetch "
+            "(add fetch-tags/fetch-depth: 0 on the checkout or an explicit refs/tags/ fetch)"
+        )
+
+
+def _check_workflow(repo: Path, rel: str, path: Path, cfg: Config, findings: list[str]) -> None:
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        findings.append(f"{rel}: not parseable: {str(exc).splitlines()[0]}")
+        return
+    if document is None:
+        return
+    if not isinstance(document, dict):
+        findings.append(f"{rel}: document top level must be a mapping")
+        return
+    jobs = document.get("jobs")
+    if jobs is None:
+        return
+    if not isinstance(jobs, dict):
+        findings.append(f"{rel}: `jobs` must be a mapping")
+        return
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict):
+            findings.append(f"{rel}: job '{job_name}' must be a mapping")
+            continue
+        steps = job.get("steps")
+        if steps is None:
+            continue
+        if not isinstance(steps, list):
+            findings.append(f"{rel}: job '{job_name}': `steps` must be a sequence")
+            continue
+        parsed: list[tuple[int, dict]] = []
+        for index, step in enumerate(steps, 1):
+            if not isinstance(step, dict):
+                findings.append(f"{rel}: job '{job_name}' step {index} must be a mapping with `uses` or `run`")
+                continue
+            parsed.append((index, step))
+            _check_step_shape(repo, rel, str(job_name), index, step, findings)
+        _check_nested_verification(rel, str(job_name), parsed, cfg, findings)
+        _check_credentials(rel, str(job_name), parsed, findings)
+        _check_installs(rel, str(job_name), parsed, cfg, findings)
+        _check_tags(rel, str(job_name), parsed, findings)
+
+
+def _workflows(repo: Path) -> list[tuple[str, Path]]:
+    base = repo / ".github" / "workflows"
+    if not base.is_dir():
+        return []
+    return [
+        (path.relative_to(repo).as_posix(), path)
+        for path in sorted(base.iterdir())
+        if path.is_file() and path.suffix in (".yml", ".yaml")
+    ]
+
+
+def check(repo: Path, cfg: Config) -> CheckResult:
+    findings: list[str] = []
+    for rel, path in _workflows(repo):
+        _check_workflow(repo, rel, path, cfg, findings)
+    return CheckResult(ok=not findings, findings=tuple(findings))

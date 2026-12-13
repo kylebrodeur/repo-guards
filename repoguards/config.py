@@ -87,6 +87,11 @@ class Config:
     prose_scope: tuple[str, ...] = ()
     prose_marker: str = ""
     hooks: tuple[dict, ...] = ()
+    # github_actions gate: declared GitHub repo visibility (never guessed
+    # from names) and extra nested-source verification script names.
+    gh_private_repos: tuple[str, ...] = ()
+    gh_public_repos: tuple[str, ...] = ()
+    gh_nested_lock_scripts: tuple[str, ...] = ()
 
     @property
     def hook_tags(self) -> tuple[str, ...]:
@@ -160,6 +165,9 @@ class Config:
                         prose_scope=tuple(data.get("prose_scope") or ()),
             prose_marker=str(data.get("prose_marker") or ""),
             hooks=tuple(data.get("hooks") or ()),
+            gh_private_repos=tuple(data.get("gh_private_repos") or ()),
+            gh_public_repos=tuple(data.get("gh_public_repos") or ()),
+            gh_nested_lock_scripts=tuple(data.get("gh_nested_lock_scripts") or ()),
         )
         return cfg
 

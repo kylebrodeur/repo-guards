@@ -8,7 +8,7 @@ guv init    <path>                           write a starter .repolice.toml
 import argparse
 from pathlib import Path
 
-from repoguards import ci, lockfile_parity, parity, prose, release, version_class
+from repoguards import ci, github_actions, lockfile_parity, parity, prose, release, version_class
 from repoguards.config import DEFAULT_CONFIG_NAMES, Config, version_on_disk
 
 GUARDS = {
@@ -16,6 +16,7 @@ GUARDS = {
     "version_class": version_class,
     "lockfile_parity": lockfile_parity,
     "prose": prose,
+    "github_actions": github_actions,
     "ci": ci,
 }
 
