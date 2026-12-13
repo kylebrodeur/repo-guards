@@ -19,20 +19,30 @@ FIXTURES = PACK / "tests" / "fixtures"
 def test_ci_snippet_uses_uv_for_bootstrap_and_check():
     snippet = (PACK / "hooks" / "ci-snippet.yml").read_text()
     assert "astral-sh/setup-uv@" in snippet
-    assert "uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py ." in snippet
+    assert 'uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .' in snippet
     assert "pip install" not in snippet
 
 
 def test_local_hook_requires_uv():
     hook = (PACK / "hooks" / "check-github-actions.sh").read_text()
     assert "command -v uv" in hook
-    assert "exec uv run --no-project --with pyyaml>=6.0 python" in hook
+    assert 'exec uv run --no-project --with "pyyaml>=6.0" python' in hook
     assert "pip install" not in hook
+
+
+def test_local_hook_runs_without_shell_redirection(tmp_path):
+    repo = fixture_repo(tmp_path, "playwright-1.62-ubuntu-26.04.yml", "package-playwright-1.62.0.json")
+    result = subprocess.run(
+        [str(PACK / "hooks" / "check-github-actions.sh"), str(repo)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "github_actions: ok" in result.stdout
+    assert not (Path.cwd() / "=6.0").exists()
 
 
 def test_standalone_entrypoint_documents_uv():
     entrypoint = (PACK / "scripts" / "check.py").read_text()
-    assert "uv run --no-project --with pyyaml>=6.0 python check.py" in entrypoint
+    assert 'uv run --no-project --with \\"pyyaml>=6.0\\" python check.py' in entrypoint
     assert "pip install" not in entrypoint
 
 

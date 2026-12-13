@@ -20,4 +20,4 @@ jobs:
       - name: Check workflow contracts
         run: |
           set -eu
-          uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .
+          uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .

@@ -34,7 +34,7 @@ unknown gate names are refused.
 ## 3. Run it locally
 
 ```sh
-uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .
+uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .
 ```
 
 Exit 0 green, 1 findings, 2 usage/config error. The only runtime dependency

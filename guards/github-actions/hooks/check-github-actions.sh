@@ -9,4 +9,4 @@ if ! command -v uv >/dev/null 2>&1; then
   echo "check-github-actions.sh: uv is required" >&2
   exit 2
 fi
-exec uv run --no-project --with pyyaml>=6.0 python "$here/../scripts/check.py" "$repo"
+exec uv run --no-project --with "pyyaml>=6.0" python "$here/../scripts/check.py" "$repo"

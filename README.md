@@ -22,7 +22,7 @@ Setup copies only the selected pack, installs its skill at the consumer's
 `.claude/skills/github-actions/SKILL.md`, and prints the destinations. It does
 not create `.repolice.toml`, add a workflow, or activate a gate. The consumer
 explicitly selects `gates = ["github_actions"]` or runs
-`uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .`.
+`uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .`.
 
 ## Install the full kit
 

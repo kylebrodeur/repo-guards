@@ -26,7 +26,7 @@ release. Static checks supplement a real GitHub run; they never replace it.
 Select ONLY this gate (precedence: `--only` > config `gates` > all):
 
 ```sh
-uv run --no-project --with pyyaml>=6.0 python tools/guards/github-actions/scripts/check.py .
+uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .
 ```
 
 With the full repo-guards CLI:
