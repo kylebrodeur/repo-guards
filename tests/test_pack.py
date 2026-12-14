@@ -18,7 +18,7 @@ FIXTURES = PACK / "tests" / "fixtures"
 
 def test_ci_snippet_uses_uv_for_bootstrap_and_check():
     snippet = (PACK / "hooks" / "ci-snippet.yml").read_text()
-    assert "astral-sh/setup-uv@" in snippet
+    assert "uses: astral-sh/setup-uv@v10.4.2" in snippet
     assert 'uv run --no-project --with "pyyaml>=6.0" python tools/guards/github-actions/scripts/check.py .' in snippet
     assert "pip install" not in snippet
 
